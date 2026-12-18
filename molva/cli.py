@@ -8,7 +8,7 @@ import yaml
 from pydantic import ValidationError
 
 from . import __version__
-from .evaluation import blind, freeze, score
+from .evaluation import blind, freeze, read, score
 from .study import run, save
 
 
@@ -40,6 +40,15 @@ def main():
                     os.environ[args.key_env] if args.key_env else None,
                 )
             )
+            if (args.root / "progress.json").exists():
+                result = read(args.root / "progress.json")
+                total = result["total"]
+                count = sum(len(batch["new"]) for batch in result["batches"])
+                print(
+                    f"Партий — {len(result['batches'])}, новых гипотез — {count}, токенов — {total['tokens']}. Остановка — {result['stop']}."
+                )
+                if total["usd"] is not None:
+                    print(f"Стоимость с учётом аудита — ${total['usd']:.4f}.")
         elif args.command == "freeze":
             freeze(args.root)
         elif args.command == "blind":

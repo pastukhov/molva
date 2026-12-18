@@ -6,12 +6,13 @@ from typing import Literal
 
 from pydantic import TypeAdapter
 
-from .study import METHODS, Prediction, Strict, Text, digest, save
+from .study import ARCHIVE_METHODS, Prediction, Strict, Text, digest, save
 
 
 class Verdict(Strict):
     status: Literal["observed", "contradicted", "unknown"]
     reason: Text
+    category: Literal["defect", "ux", "need", "other"] | None = None
 
 
 def read(path):
@@ -26,7 +27,7 @@ def read(path):
 def freeze(root):
     files = {
         m: digest(root / (m + ".json"))
-        for m in METHODS
+        for m in ARCHIVE_METHODS
         if (root / (m + ".json")).is_file()
     }
     validate(root, files)
@@ -38,8 +39,8 @@ def forecasts(root):
 
 
 def validate(root, frozen):
-    if not 2 <= len(frozen) <= 3 or not set(frozen) <= set(METHODS):
-        raise ValueError("Expected two or three methods")
+    if not 2 <= len(frozen) <= 4 or not set(frozen) <= set(ARCHIVE_METHODS):
+        raise ValueError("Expected two to four methods")
     rows = {}
     sizes = set()
     for method, sha in frozen.items():
@@ -71,6 +72,18 @@ def partition(ids, path):
 def blind(root, groups=None, seed=None):
     rows = forecasts(root)
     clusters = partition(rows, groups)
+    # A carried-over audit item is one observation, even without manual grouping.
+    if "adaptive" in read(root / "frozen.json"):
+        audit = {row.scenario: k for k, row in rows.items() if k.startswith("audit:")}
+        for ref, row in rows.items():
+            origin = audit.get(row.scenario)
+            if not ref.startswith("adaptive:") or not origin or row != rows[origin]:
+                continue
+            left = next(g for g in clusters if origin in g)
+            right = next(g for g in clusters if ref in g)
+            if left is not right:
+                left.extend(right)
+                clusters.remove(right)
     random.Random(seed).shuffle(clusters)
     cases = {}
     key = {}
@@ -79,7 +92,7 @@ def blind(root, groups=None, seed=None):
             raise ValueError("Cannot count two ranks from one method as one case")
         cid = f"H{i:02}"
         key[cid] = group
-        cases[cid] = rows[group[0]].model_dump(exclude={"sources"})
+        cases[cid] = rows[group[0]].model_dump(include={"scenario", "evidence"})
     save(root / "cases.json", cases)
     save(root / "key.json", key)
     save(
@@ -109,7 +122,7 @@ def cost(root):
 
 
 def score(root, results, families=None):
-    forecasts(root)
+    rows = forecasts(root)
     if read(root / "sealed.json") != {
         name: digest(root / name) for name in ("cases.json", "key.json", "frozen.json")
     }:
@@ -156,6 +169,99 @@ def score(root, results, families=None):
         )
         report["methods"][method] = stats
         lines.append(" | ".join([method, *map(str, stats.values())]))
+    classified = {cid: v.category for cid, v in verdicts.items() if v.category}
+    if set(classified) - observed:
+        raise ValueError("Classify only observed cases")
+    if classified:
+        report["verified_categories"] = {}
+        lines.extend(
+            [
+                "",
+                "## Оценка проверяющего",
+                "",
+                "Метод | Дефекты | UX | Потребности | Прочее | Без оценки | Уникальные дефекты",
+                "---|---|---|---|---|---|---",
+            ]
+        )
+        for method in report["methods"]:
+            cases = [cid for cid in observed if method in actors[cid]]
+            counts = {
+                k: sum(classified.get(cid) == k for cid in cases)
+                for k in ("defect", "ux", "need", "other")
+            }
+            counts["unclassified"] = sum(cid not in classified for cid in cases)
+            counts["unique_defects"] = sum(
+                actors[cid] == {method} and classified.get(cid) == "defect"
+                for cid in cases
+            )
+            report["verified_categories"][method] = counts
+            lines.append(" | ".join([method, *map(str, counts.values())]))
+    categories = {}
+    for cid, refs in key.items():
+        for ref in refs:
+            label = rows[ref].category
+            if label:
+                categories[ref] = {
+                    "case": cid,
+                    "category": label,
+                    "status": verdicts[cid].status,
+                }
+    if categories:
+        report["predicted_categories"] = categories
+        lines.extend(
+            [
+                "",
+                "## Предварительная классификация",
+                "",
+                "Прогноз | Случай | Категория | Проверка",
+                "---|---|---|---",
+            ]
+        )
+        for ref, item in sorted(categories.items()):
+            lines.append(" | ".join([ref, *item.values()]))
+    if (root / "progress.json").exists() and "adaptive" in report["methods"]:
+        progress = read(root / "progress.json")
+        total = report["usd"]
+        audit = read(root / "usage.json")["audit"].get("usd")
+        unique = report["methods"]["adaptive"]["unique"]
+        extra = total - audit if total is not None and audit is not None else None
+        report["adaptive"] = {
+            "stop": progress["stop"],
+            "batches": len(progress["batches"]),
+            "audit_usd": audit,
+            "incremental_usd": extra,
+            "usd_per_unique_observation": total / unique
+            if unique and total is not None
+            else None,
+            "incremental_usd_per_unique_observation": extra / unique
+            if unique and extra is not None
+            else None,
+        }
+        lines.extend(
+            [
+                "",
+                "## Адаптивный режим",
+                "",
+                f"Завершено партий — {len(progress['batches'])}. Причина остановки — {progress['stop']}.",
+            ]
+        )
+        if classified and set(classified) == observed and total is not None:
+            defects = report["verified_categories"]["adaptive"]["unique_defects"]
+            report["adaptive"]["usd_per_unique_defect"] = (
+                total / defects if defects else None
+            )
+            if defects:
+                lines.append(
+                    f"На уникальный подтверждённый дефект ${total / defects:.4f}."
+                )
+        if extra is not None:
+            lines.append(
+                f"Всего ${total:.4f}, включая аудит ${audit:.4f}. Дополнительные затраты ${extra:.4f}."
+            )
+            if unique:
+                lines.append(
+                    f"На уникальное наблюдение ${total / unique:.4f}, сверх аудита ${extra / unique:.4f}."
+                )
     lines.extend(
         ["", "Наблюдаемое поведение само по себе не доказывает дефект или спрос."]
     )

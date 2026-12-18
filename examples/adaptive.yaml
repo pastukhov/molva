@@ -1,0 +1,18 @@
+model: local-model
+domain: Планирование встреч
+question: Какие действия организатора приведут к неожиданному результату?
+inputs: [invite.txt]
+profile: adaptive
+count: 5
+seed: 407
+temperature: 0.2
+# Пример цен за миллион токенов. Замените на тариф своего сервера.
+usd_per_million: [8, 40]
+adaptive:
+  interview_inputs: [invite.txt]
+  batches: 4
+  patience: 2
+  excerpts: 2
+  max_tokens: 150000
+  max_usd: 3
+  max_usd_per_new: 1.5
