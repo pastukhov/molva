@@ -17,7 +17,7 @@ from . import __version__
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 METHODS = ("plain", "molva", "audit")
-ARCHIVE_METHODS = (*METHODS, "adaptive")
+ARCHIVE_METHODS = (*METHODS, "adaptive", "combined")
 SEGMENTS = [
     "target",
     "adjacent",
@@ -53,7 +53,7 @@ class Config(Strict):
     question: Text
     domain: Text
     inputs: list[Text] = Field(min_length=1)
-    profile: Literal["pilot", "full", "adaptive"] = "pilot"
+    profile: Literal["pilot", "full", "adaptive", "combined"] = "pilot"
     adaptive: AdaptiveOptions | None = None
     count: int = Field(default=10, ge=1, le=30)
     concurrency: int = Field(default=2, ge=1, le=16)
@@ -70,8 +70,8 @@ class Config(Strict):
         if cfg.usd_per_million and min(cfg.usd_per_million) < 0:
             raise ValueError("Negative price")
         opt = cfg.adaptive
-        if (cfg.profile == "adaptive") != bool(opt):
-            raise ValueError("Specify adaptive options only for profile adaptive")
+        if (cfg.profile in ("adaptive", "combined")) != bool(opt):
+            raise ValueError("Specify adaptive options only for adaptive or combined")
         if opt:
             if not set(opt.interview_inputs + opt.analysis_inputs) <= set(cfg.inputs):
                 raise ValueError("Adaptive inputs must belong to inputs")

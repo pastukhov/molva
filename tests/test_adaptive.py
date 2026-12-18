@@ -59,6 +59,9 @@ class AdaptiveTests(unittest.TestCase):
             if len(self.calls) == 1:
                 self.assertIn("INTERNAL", prompt)
                 result = [finding("A"), finding("B")]
+            elif self.cfg["profile"] == "combined" and len(self.calls) == 2:
+                self.assertIn("Проведи продуктовый аудит", prompt)
+                result = getattr(self, "audit", [finding("A"), finding("C")])
             elif "history" in prompt and "Синтетический респондент" in prompt:
                 self.assertNotIn("INTERNAL", prompt)
                 self.assertNotIn("travel bags", prompt)
@@ -86,6 +89,39 @@ class AdaptiveTests(unittest.TestCase):
 
         with patch.object(httpx.AsyncClient, "post", post):
             asyncio.run(run(path, self.out, "http://localhost:1234/v1", None))
+
+    def test_combined_controls_and_cost(self):
+        self.cfg["profile"] = "combined"
+        self.batches[0].append(finding("C!", ["P02"]))
+        self.launch()
+        self.assertEqual(len(self.calls), 24)
+        self.assertEqual(
+            [r["scenario"] for r in read(self.out / "combined.json")], ["Lost bag", "A"]
+        )
+        self.assertIn('"known": ["A", "B", "C"]', self.calls[12])
+        blind(self.out)
+        cases = read(self.out / "cases.json")
+        self.assertEqual(len(cases), 4)
+        save(
+            self.root / "results",
+            {
+                cid: {"status": "observed", "reason": "test", "category": "defect"}
+                for cid in cases
+            },
+        )
+        report, _ = score(self.out, self.root / "results")
+        self.assertEqual(report["verified_categories"]["combined"]["unique_defects"], 1)
+        self.assertAlmostEqual(
+            report["combined"]["incremental_usd_per_unique_defect"], 22 * 70 / 1e6
+        )
+        self.assertAlmostEqual(report["usd"], 24 * 70 / 1e6)
+
+    def test_combined_rejects_duplicate_audit(self):
+        self.cfg["profile"] = "combined"
+        self.audit = [finding("B"), finding("b!")]
+        with self.assertRaisesRegex(ValueError, "Invalid audit"):
+            self.launch()
+        self.assertFalse((self.out / "frozen.json").exists())
 
     def test_saturation_and_scoring(self):
         self.launch()
