@@ -1,0 +1,151 @@
+{
+  "type": "object",
+  "properties": {
+    "synthetic": {
+      "const": true
+    },
+    "mode": {
+      "enum": [
+        "isolated",
+        "single-context"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stimulus": {
+      "type": "string",
+      "minLength": 1
+    },
+    "criterion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "interviews": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "group": {
+            "enum": [
+              "main",
+              "holdout"
+            ]
+          },
+          "profile": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "enum": [
+              "complete",
+              "refused",
+              "failed"
+            ]
+          },
+          "turns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "q": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "a": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "id",
+                "q",
+                "a"
+              ],
+              "additionalProperties": false
+            },
+            "uniqueItems": true,
+            "maxItems": 10
+          }
+        },
+        "required": [
+          "id",
+          "group",
+          "profile",
+          "status",
+          "turns"
+        ],
+        "additionalProperties": false
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "claim": {
+            "type": "string",
+            "minLength": 1
+          },
+          "group": {
+            "enum": [
+              "main",
+              "holdout"
+            ]
+          },
+          "support": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true,
+            "minItems": 1
+          },
+          "counter": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "experiment": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "claim",
+          "group",
+          "support",
+          "counter",
+          "experiment"
+        ],
+        "additionalProperties": false
+      },
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "synthetic",
+    "mode",
+    "model",
+    "stimulus",
+    "criterion",
+    "interviews",
+    "findings"
+  ],
+  "additionalProperties": false
+}

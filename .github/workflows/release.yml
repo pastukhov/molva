@@ -1,0 +1,33 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: molva-release
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(git tag --points-at HEAD --list 'v[0-9]*' | head -1)
+          if [[ -z "$tag" ]]; then
+            tag=$(bash scripts/version.sh)
+            [[ -n "$tag" ]] || exit 0
+            git tag "$tag"
+            git push origin "refs/tags/$tag"
+          fi
+          git archive --prefix=molva/ -o molva.zip "$tag" SKILL.md README.md LICENSE AGENTS.md scripts methodology prompts templates schemas examples evals
+          sha256sum molva.zip > SHA256SUMS
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --generate-notes molva.zip SHA256SUMS
+          fi

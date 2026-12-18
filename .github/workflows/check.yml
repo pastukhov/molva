@@ -1,0 +1,28 @@
+name: CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --check "$BASE" "$HEAD_SHA"
+          echo "$TITLE" > /tmp/msg
+          scripts/validate_conventional_commit.sh /tmp/msg
+          for sha in $(git rev-list "$BASE..$HEAD_SHA"); do
+            git show -s --format=%B "$sha" > /tmp/msg
+            scripts/validate_conventional_commit.sh /tmp/msg
+          done
+          npm install --prefix "$RUNNER_TEMP" ajv@8.17.1 --ignore-scripts
+          NODE_PATH="$RUNNER_TEMP/node_modules" bash evals/check.sh
