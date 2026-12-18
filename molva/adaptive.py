@@ -125,26 +125,41 @@ async def execute(cfg, out, panel, ask, interview, budget, analysis):
     batches = []
     records = {}
     additions = []
-    audit = []
+    bases = ("plain", "audit") if cfg.profile == "combined" else ("audit",)
+    forecasts = []
     reason = "batch_limit"
     quiet = 0
     try:
-        audit = await ask(
-            "audit",
-            f"{cfg.question}\nПроведи продуктовый аудит путей и пограничных состояний. Ровно {cfg.count} разных гипотез, sources всегда пуст.\n"
-            + FORMAT,
-            list[Finding],
-            output=cfg.count * 300 + 200,
-        )
-        seen = {identity(row) for row in audit}
-        if (
-            len(audit) != cfg.count
-            or len(seen) != cfg.count
-            or "" in seen
-            or any(row["sources"] for row in audit)
-        ):
-            raise ValueError("Invalid audit size, scenarios or attribution")
-        save(out / "audit.json", audit)
+        for method in bases:
+            instruction = (
+                "Проведи продуктовый аудит путей и пограничных состояний."
+                if method == "audit"
+                else ""
+            )
+            rows = await ask(
+                method,
+                f"{cfg.question}\n{instruction} Ровно {cfg.count} разных гипотез, sources всегда пуст.\n"
+                + FORMAT,
+                list[Finding],
+                output=cfg.count * 300 + 200,
+            )
+            keys = {identity(row) for row in rows}
+            if (
+                len(rows) != cfg.count
+                or len(keys) != cfg.count
+                or "" in keys
+                or any(row["sources"] for row in rows)
+            ):
+                raise ValueError(f"Invalid {method} size, scenarios or attribution")
+            save(out / f"{method}.json", rows)
+            forecasts.append(rows)
+        baseline = []
+        seen = set()
+        for pair in zip(*forecasts, strict=True):
+            for row in pair:
+                if identity(row) not in seen:
+                    seen.add(identity(row))
+                    baseline.append(row)
         for start in range(0, len(panel), 5):
             if batches:
                 last = batches[-1]
@@ -159,7 +174,7 @@ async def execute(cfg, out, panel, ask, interview, budget, analysis):
             for pid, segment in panel[start : start + 5]:
                 _, data = await interview(pid, segment)
                 records[pid] = batch[pid] = data
-            known = [r["scenario"] for r in audit + additions]
+            known = [r["scenario"] for r in baseline + additions]
             prompt = f"""{cfg.question}
 Сопоставь только эту пятёрку интервью с известными гипотезами. Верни от 0 до {cfg.count} новых гипотез. Если нет новых триггеров или симптомов, верни []. Перефразирование не считается. В sources перечисли ID из этой пятёрки, у каждого вывода хотя бы одно основание. Отказ не означает спрос.
 {FORMAT}
@@ -218,16 +233,17 @@ async def execute(cfg, out, panel, ask, interview, budget, analysis):
             "batches": batches,
             "total": budget.snapshot(),
             "audit_included": True,
+            "profile": cfg.profile,
         },
     )
     if not batches:
         raise ValueError(
             "Budget exhausted before first complete batch; see progress.json"
         )
-    # Keep novel findings first. The shared audit supplies remaining ranks.
-    ranked = (additions + audit)[: cfg.count]
-    save(out / "adaptive.json", ranked)
+    # Keep novel findings first. The interleaved baseline supplies remaining ranks.
+    ranked = (additions + baseline)[: cfg.count]
+    save(out / f"{cfg.profile}.json", ranked)
     save(
         out / "frozen.json",
-        {m: digest(out / (m + ".json")) for m in ("audit", "adaptive")},
+        {m: digest(out / (m + ".json")) for m in (*bases, cfg.profile)},
     )

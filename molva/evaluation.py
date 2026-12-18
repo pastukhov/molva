@@ -39,8 +39,10 @@ def forecasts(root):
 
 
 def validate(root, frozen):
-    if not 2 <= len(frozen) <= 4 or not set(frozen) <= set(ARCHIVE_METHODS):
-        raise ValueError("Expected two to four methods")
+    if not 2 <= len(frozen) <= len(ARCHIVE_METHODS) or not set(frozen) <= set(
+        ARCHIVE_METHODS
+    ):
+        raise ValueError("Expected two to five methods")
     rows = {}
     sizes = set()
     for method, sha in frozen.items():
@@ -72,12 +74,12 @@ def partition(ids, path):
 def blind(root, groups=None, seed=None):
     rows = forecasts(root)
     clusters = partition(rows, groups)
-    # A carried-over audit item is one observation, even without manual grouping.
-    if "adaptive" in read(root / "frozen.json"):
-        audit = {row.scenario: k for k, row in rows.items() if k.startswith("audit:")}
-        for ref, row in rows.items():
-            origin = audit.get(row.scenario)
-            if not ref.startswith("adaptive:") or not origin or row != rows[origin]:
+    # Exact carryovers share a verdict even when both controls match.
+    for ref, row in rows.items():
+        if not ref.startswith(("adaptive:", "combined:")):
+            continue
+        for origin, source in rows.items():
+            if not origin.startswith(("plain:", "audit:")) or source != row:
                 continue
             left = next(g for g in clusters if origin in g)
             right = next(g for g in clusters if ref in g)
@@ -219,16 +221,29 @@ def score(root, results, families=None):
         )
         for ref, item in sorted(categories.items()):
             lines.append(" | ".join([ref, *item.values()]))
-    if (root / "progress.json").exists() and "adaptive" in report["methods"]:
+    if (root / "progress.json").exists():
         progress = read(root / "progress.json")
+        profile = progress.get("profile", "adaptive")
+        if profile not in ("combined", "adaptive") or profile not in report["methods"]:
+            raise ValueError("Progress does not match forecasts")
         total = report["usd"]
         audit = read(root / "usage.json")["audit"].get("usd")
-        unique = report["methods"]["adaptive"]["unique"]
-        extra = total - audit if total is not None and audit is not None else None
-        report["adaptive"] = {
+        plain = (
+            read(root / "usage.json")["plain"].get("usd")
+            if profile == "combined"
+            else 0
+        )
+        unique = report["methods"][profile]["unique"]
+        extra = (
+            total - audit - plain
+            if plain is not None and total is not None and audit is not None
+            else None
+        )
+        report[profile] = {
             "stop": progress["stop"],
             "batches": len(progress["batches"]),
             "audit_usd": audit,
+            "plain_usd": plain,
             "incremental_usd": extra,
             "usd_per_unique_observation": total / unique
             if unique and total is not None
@@ -240,15 +255,20 @@ def score(root, results, families=None):
         lines.extend(
             [
                 "",
-                "## Адаптивный режим",
+                "## Комбинированный режим"
+                if profile == "combined"
+                else "## Адаптивный режим",
                 "",
                 f"Завершено партий — {len(progress['batches'])}. Причина остановки — {progress['stop']}.",
             ]
         )
         if classified and set(classified) == observed and total is not None:
-            defects = report["verified_categories"]["adaptive"]["unique_defects"]
-            report["adaptive"]["usd_per_unique_defect"] = (
+            defects = report["verified_categories"][profile]["unique_defects"]
+            report[profile]["usd_per_unique_defect"] = (
                 total / defects if defects else None
+            )
+            report[profile]["incremental_usd_per_unique_defect"] = (
+                extra / defects if defects and extra is not None else None
             )
             if defects:
                 lines.append(
@@ -256,11 +276,11 @@ def score(root, results, families=None):
                 )
         if extra is not None:
             lines.append(
-                f"Всего ${total:.4f}, включая аудит ${audit:.4f}. Дополнительные затраты ${extra:.4f}."
+                f"Всего ${total:.4f}, базовые запросы ${audit + plain:.4f}. Дополнительные затраты ${extra:.4f}."
             )
             if unique:
                 lines.append(
-                    f"На уникальное наблюдение ${total / unique:.4f}, сверх аудита ${extra / unique:.4f}."
+                    f"На уникальное наблюдение ${total / unique:.4f}, сверх базы ${extra / unique:.4f}."
                 )
     lines.extend(
         ["", "Наблюдаемое поведение само по себе не доказывает дефект или спрос."]
