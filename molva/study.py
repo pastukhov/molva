@@ -17,6 +17,7 @@ from . import __version__
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 METHODS = ("plain", "molva", "audit")
+ARCHIVE_METHODS = (*METHODS, "adaptive")
 SEGMENTS = [
     "target",
     "adjacent",
@@ -34,12 +35,26 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+class AdaptiveOptions(Strict):
+    batches: int = Field(default=4, ge=1, le=6)
+    patience: int = Field(default=2, ge=1, le=6)
+    analysis_inputs: list[Text] = Field(default_factory=list)
+    interview_inputs: list[Text] = Field(min_length=1)
+    excerpts: int = Field(default=2, ge=1, le=8)
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_usd: float | None = Field(default=None, gt=0)
+    max_usd_per_new: float | None = Field(default=None, gt=0)
+    image_tokens: int = Field(default=2048, gt=0)
+    overhead_tokens: int = Field(default=128, ge=0)
+
+
 class Config(Strict):
     model: Text
     question: Text
     domain: Text
     inputs: list[Text] = Field(min_length=1)
-    profile: Literal["pilot", "full"] = "pilot"
+    profile: Literal["pilot", "full", "adaptive"] = "pilot"
+    adaptive: AdaptiveOptions | None = None
     count: int = Field(default=10, ge=1, le=30)
     concurrency: int = Field(default=2, ge=1, le=16)
     seed: int = 42
@@ -54,6 +69,18 @@ class Config(Strict):
         cfg = cls.model_validate(raw)
         if cfg.usd_per_million and min(cfg.usd_per_million) < 0:
             raise ValueError("Negative price")
+        opt = cfg.adaptive
+        if (cfg.profile == "adaptive") != bool(opt):
+            raise ValueError("Specify adaptive options only for profile adaptive")
+        if opt:
+            if not set(opt.interview_inputs + opt.analysis_inputs) <= set(cfg.inputs):
+                raise ValueError("Adaptive inputs must belong to inputs")
+            if (opt.max_usd or opt.max_usd_per_new) and (
+                not cfg.usd_per_million or not all(cfg.usd_per_million)
+            ):
+                raise ValueError(
+                    "Specify positive input and output prices for USD limits"
+                )
         return cfg
 
 
@@ -68,6 +95,7 @@ class Interview(Strict):
 
 
 class Prediction(Strict):
+    category: Literal["defect", "ux", "need"] | None = None
     scenario: Text
     evidence: Text
     sources: list[Text] = Field(default_factory=list)
@@ -125,6 +153,16 @@ def panel(cfg):
     rng = random.Random(cfg.seed)
     if cfg.profile == "pilot":
         return [("P01", "target"), ("P02", "alternative"), ("P03", "outside")], []
+    if cfg.adaptive:
+        pool = [s for s, n in zip(SEGMENTS, QUOTAS) for _ in range(n)]
+        rng.shuffle(pool)
+        # Ensure the pilot batch includes both intended and non-target users.
+        for i, s in enumerate(("target", "alternative", "outside")):
+            j = pool.index(s, i)
+            pool[i], pool[j] = pool[j], pool[i]
+        return [
+            (f"P{i:02}", v) for i, v in enumerate(pool[: cfg.adaptive.batches * 5], 1)
+        ], []
     main, hold = [], []
     for name, n, k in zip(SEGMENTS, QUOTAS, RESERVE):
         main.extend([name] * (n - k))
@@ -167,16 +205,20 @@ async def run(path, out, endpoint, key):
         },
     )
     usage = {}
+    if cfg.adaptive:
+        from .adaptive import Budget, execute, select
+
+        budget = Budget(cfg.adaptive, cfg.usd_per_million, usage)
     limit = asyncio.Semaphore(cfg.concurrency)
     headers = {"Authorization": "Bearer " + key} if key else {}
     async with httpx.AsyncClient(
         timeout=180, headers=headers, trust_env=False
     ) as client:
 
-        async def ask(tag, prompt, kind, images=True):
+        async def ask(tag, prompt, kind, images=True, *, subset=None, output=2048):
             content = [{"type": "text", "text": prompt}]
             if images:
-                content.extend(parts)
+                content.extend(parts if subset is None else subset)
             body = {
                 "model": cfg.model,
                 "temperature": cfg.temperature,
@@ -193,6 +235,10 @@ async def run(path, out, endpoint, key):
                     },
                 ],
             }
+            if cfg.adaptive:
+                body["max_tokens"] = budget.allow(
+                    body["messages"][0]["content"], content, output
+                )
             async with limit:
                 start = time.monotonic()
                 response = await client.post(
@@ -207,23 +253,33 @@ async def run(path, out, endpoint, key):
                     "input": u.get("prompt_tokens"),
                     "output": u.get("completion_tokens"),
                 }
+                if cfg.adaptive:
+                    budget.record(tag)
                 if len({v["model"] for v in usage.values() if v["model"]}) > 1:
                     raise ValueError("Endpoint changed model during study")
                 answer = TypeAdapter(kind).validate_json(
                     result["choices"][0]["message"]["content"]
                 )
-                return TypeAdapter(kind).dump_python(answer, mode="json")
+                return TypeAdapter(kind).dump_python(
+                    answer, mode="json", exclude_none=True
+                )
 
         async def interview(pid, segment):
             prompt = f"""Синтетический респондент {pid}, сегмент {segment}, область {cfg.domain}.
 Придумай конкретную роль, бюджет времени и текущий способ решения без упоминания продукта.
 Верни {{"profile":"...","history":["Что случилось в прошлый раз?","Как справились?"]}} с ответами от первого лица."""
-            bg = await ask(pid + "-before", prompt, Background, False)
+            bg = await ask(pid + "-before", prompt, Background, False, output=450)
+            subset = None
+            if cfg.adaptive:
+                subset, refs = select(cfg, parts, bg, int(pid[1:]) - 1)
+                bg["materials"] = refs
             data = await ask(
                 pid,
                 'Продолжи от лица этого респондента. Что здесь можно сделать? Какой первый шаг? Что выберешь и почему? Ответь по порядку, допускается досрочный отказ. Верни {"status":"complete или refused","answers":["..."]}. Профиль: '
                 + json.dumps(bg, ensure_ascii=False),
                 Interview,
+                subset=subset,
+                output=550,
             )
             if data["status"] == "complete" and len(data["answers"]) != 3:
                 raise ValueError(f"Incomplete interview: {pid}")
@@ -265,6 +321,14 @@ async def run(path, out, endpoint, key):
             return rows
 
         try:
+            if cfg.adaptive:
+                analysis = [
+                    p
+                    for name, p in zip(cfg.inputs, parts, strict=True)
+                    if name in cfg.adaptive.analysis_inputs
+                ]
+                await execute(cfg, out, main, ask, interview, budget, analysis)
+                return
             await predict("plain")
             await predict("audit")
             rows = await predict("molva", await series(main, "interviews"))
