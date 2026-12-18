@@ -1,0 +1,9 @@
+model: local-model
+domain: Планирование встреч
+question: Какие действия организатора приведут к неожиданному результату?
+inputs: [invite.txt]
+profile: pilot
+count: 3
+concurrency: 2
+seed: 42
+temperature: 0.2

@@ -1,1 +1,7 @@
 .molva/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+.ruff_cache/
