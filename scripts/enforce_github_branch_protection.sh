@@ -301,4 +301,3 @@ else
   echo "required checks: none configured (set them later with --check ...)"
 fi
 echo "repository setting enabled: delete_branch_on_merge=true"
-

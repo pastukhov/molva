@@ -26,7 +26,7 @@ jobs:
             git tag "$tag"
             git push origin "refs/tags/$tag"
           fi
-          git archive --prefix=molva/ -o molva.zip "$tag" SKILL.md README.md LICENSE methodology prompts templates schemas examples evals
+          git archive --prefix=molva/ -o molva.zip "$tag" SKILL.md README.md LICENSE AGENTS.md scripts methodology prompts templates schemas examples evals
           sha256sum molva.zip > SHA256SUMS
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --verify-tag --generate-notes molva.zip SHA256SUMS

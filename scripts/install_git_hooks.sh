@@ -27,4 +27,3 @@ HOOK
 chmod +x "$hook_path"
 echo "installed commit-msg hook: $hook_path"
 echo "validator: $validator_abs"
-

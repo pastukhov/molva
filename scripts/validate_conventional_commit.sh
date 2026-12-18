@@ -36,4 +36,3 @@ echo "  refactor!: remove legacy v1 endpoint" >&2
 echo >&2
 echo "allowed types: build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test" >&2
 exit 1
-
