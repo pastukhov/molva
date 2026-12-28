@@ -248,7 +248,7 @@ class ReviewGateTests(unittest.TestCase):
         self.assertIn('github.event.comment.user.login', workflow)
         self.assertIn('workflow_run:', workflow)
         self.assertIn('Codex Review Evidence Signal', workflow)
-        self.assertIn('types: [requested, completed]', workflow)
+        self.assertIn('types: [requested, in_progress, completed]', workflow)
         self.assertIn('needs.resolve.outputs.number', workflow)
         self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
         self.assertIn("persist-credentials: false", workflow)
