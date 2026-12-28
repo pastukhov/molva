@@ -1,0 +1,60 @@
+name: Dependabot Codex review gate
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: write
+
+concurrency:
+  group: dependabot-codex-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Verify Codex review
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Mark exact PR head pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$PR_HEAD" \
+            -f context='Codex review complete' -f state=pending \
+            -f description='Waiting for a clean Codex review' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+      # Never checkout the PR head, execute PR-controlled code, or consume PR artifacts.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/dependabot_review_gate.py
+          sparse-checkout-cone-mode: false
+      - name: Require authentic clean exact-head review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/dependabot_review_gate.py
+      - name: Publish exact PR head result
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          state=failure
+          description='Clean exact-head Codex review not verified'
+          if [[ "$JOB_STATUS" == success ]]; then
+            state=success
+            description='Clean Codex review verified for exact head'
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$PR_HEAD" \
+            -f context='Codex review complete' -f state="$state" \
+            -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
