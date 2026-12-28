@@ -56,11 +56,12 @@ def clean_review(comments, head, inline_comments=(), reviews=()):
                    and r.get("state") == "CHANGES_REQUESTED" for r in reviews)
 
 
-def github(path):
+def github(path, payload=None):
     endpoint = os.environ["GITHUB_API_URL"].rstrip("/") + path
-    request = Request(endpoint, headers={
+    request = Request(endpoint, data=None if payload is None else json.dumps(payload).encode(), headers={
         "Authorization": "Bearer " + os.environ["GH_TOKEN"],
         "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "codex-review-gate",
     })
@@ -87,13 +88,70 @@ def assert_current(pr, head, repo):
         raise RuntimeError("PR closed, retargeted, or head changed; use a fresh check")
 
 
+def is_ci_run(run, head=None):
+    return (run.get("name") == "CI" and run.get("event") == "pull_request"
+            and (run.get("path") or "").split("@", 1)[0] == ".github/workflows/check.yml"
+            and (head is None or run.get("head_sha") == head))
+
+
+def live_main(repo, api=github):
+    sha = api(f"/repos/{repo}/git/ref/heads/main")["object"]["sha"]
+    if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{40}", sha) is None:
+        raise RuntimeError("Invalid authoritative main SHA")
+    return sha
+
+
+def require_current_base(repo, pr, head, api=github):
+    assert_current(pr, head, repo)
+    base = live_main(repo, api)
+    if pr["base"].get("sha") != base:
+        raise RuntimeError("PR base metadata stale; refresh normal PR CI")
+    comparison = api(f"/repos/{repo}/compare/{base}...{head}")
+    if (comparison.get("behind_by") != 0
+            or comparison.get("merge_base_commit", {}).get("sha") != base):
+        raise RuntimeError("PR is behind authoritative main; update branch and rerun CI")
+    return base
+
+
+def ci_state(runs, pr, head, base):
+    """Only latest normal CI for the exact current head *and* current base."""
+    exact = [run for run in runs if is_ci_run(run, head)]
+    if not exact:
+        return "pending"
+    latest = max(exact, key=lambda run: run["id"])
+    if latest.get("status") != "completed":
+        return "pending"
+    associations = latest.get("pull_requests") or []
+    if len(associations) != 1:
+        return "pending"
+    assoc = associations[0]
+    def match(side, sha, ref):
+        row = assoc.get(side) or {}
+        actual = pr[side]
+        repo_id = (actual.get("repo") or {}).get("id")
+        return (repo_id is not None and row.get("sha") == sha and row.get("ref") == ref
+                and (row.get("repo") or {}).get("id") == repo_id)
+    if (assoc.get("number") != pr["number"] or not match("head", head, pr["head"]["ref"])
+            or not match("base", base, "main")
+            or latest.get("head_branch") != pr["head"]["ref"]
+            or (latest.get("head_repository") or {}).get("id") != pr["head"]["repo"]["id"]):
+        return "pending"
+    return "success" if latest.get("conclusion") == "success" else "failure"
+
+
+def latest_ci_state(repo, pr, head, base):
+    query = urlencode({"event": "pull_request", "head_sha": head, "per_page": 100})
+    result = github(f"/repos/{repo}/actions/workflows/check.yml/runs?{query}")
+    runs = result.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise RuntimeError("Unexpected GitHub CI response")
+    return ci_state(runs, pr, head, base)
+
+
 def resolve_event(event_name, event, repo, api=github):
     """Resolve the live PR; never accept an arbitrary branch/SHA from a comment."""
     expected_head = None
-    if event_name == "pull_request_target":
-        number = event["number"]
-        expected_head = event["pull_request"]["head"]["sha"]
-    elif event_name == "issue_comment":
+    if event_name == "issue_comment":
         comment = event["comment"]
         if (not event["issue"].get("pull_request")
                 or not is_codex(comment.get("user"))
@@ -103,10 +161,14 @@ def resolve_event(event_name, event, repo, api=github):
         number = event["issue"]["number"]
     elif event_name == "workflow_run":
         run = event["workflow_run"]
-        if (run.get("name") != "Codex Review Evidence Signal"
+        if is_ci_run(run):
+            expected_head = run.get("head_sha")
+            if not isinstance(expected_head, str) or re.fullmatch(r"[a-f0-9]{40}", expected_head) is None:
+                raise RuntimeError("Normal PR CI event missing exact head")
+        elif (run.get("name") != "Codex Review Evidence Signal"
                 or run.get("event") not in {"pull_request_review", "pull_request_review_comment"}
                 or (run.get("path") or "").split("@", 1)[0] != ".github/workflows/codex-review-evidence.yml"):
-            raise RuntimeError("Not a review evidence workflow event")
+            raise RuntimeError("Not a trusted PR CI or review evidence workflow event")
         prs = run.get("pull_requests") or []
         if len(prs) > 1:
             raise RuntimeError("Ambiguous signal PR")
@@ -133,8 +195,14 @@ def resolve_event(event_name, event, repo, api=github):
         raise RuntimeError("Invalid PR number")
     pr = api(f"/repos/{repo}/pulls/{number}")
     head = pr["head"]["sha"]
-    assert_current(pr, expected_head or head, repo)
-    base_sha = pr["base"]["sha"]
+    assert_current(pr, head, repo)
+    # A stale CI signal still refreshes the live head, never authorizes its old head.
+    if event_name == "workflow_run":
+        run_repo = (run.get("head_repository") or {}).get("full_name")
+        if run.get("head_branch") != pr["head"].get("ref") or run_repo != (pr["head"].get("repo") or {}).get("full_name"):
+            raise RuntimeError("Signal branch/repository does not match the live PR")
+    # Use the authoritative target ref, not PR-associated base metadata, for trusted checkout.
+    base_sha = live_main(repo, api)
     for sha in (head, base_sha):
         if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{40}", sha) is None:
             raise RuntimeError("Invalid commit SHA")
@@ -149,6 +217,27 @@ def resolve_context():
             out.write(f"{key}={value}\n")
 
 
+def invalidate_stale_base():
+    repo = os.environ["GITHUB_REPOSITORY"]
+    for row in paginated(f"/repos/{repo}/pulls"):
+        number = row["number"]
+        pr = github(f"/repos/{repo}/pulls/{number}")
+        if pr.get("state") != "open" or pr.get("base", {}).get("ref") != "main":
+            continue
+        head = pr["head"]["sha"]
+        try:
+            base = require_current_base(repo, pr, head, github)
+            if latest_ci_state(repo, pr, head, base) == "success":
+                continue
+        except RuntimeError:
+            pass
+        github(f"/repos/{repo}/statuses/{head}", {
+            "context": "Codex review complete", "state": "pending",
+            "description": "Main advanced; fresh exact-base CI and Codex proof required",
+            "target_url": f'{os.environ["GITHUB_SERVER_URL"]}/{repo}/actions/runs/{os.environ["GITHUB_RUN_ID"]}',
+        })
+
+
 def main():
     repo = os.environ["GITHUB_REPOSITORY"]
     number = int(os.environ["PR_NUMBER"])
@@ -159,7 +248,14 @@ def main():
     deadline = time.monotonic() + 12 * 60
     print(f"Waiting for clean Codex review of PR #{number} at {head}", flush=True)
     while time.monotonic() < deadline:
-        assert_current(github(pr_path), head, repo)
+        pr = github(pr_path)
+        base = require_current_base(repo, pr, head, github)
+        state = latest_ci_state(repo, pr, head, base)
+        if state == "failure":
+            raise RuntimeError("Latest exact-head normal PR CI did not succeed")
+        if state != "success":
+            time.sleep(15)
+            continue
         comments = list(paginated(f"/repos/{repo}/issues/{number}/comments"))
         if clean_review(comments, head):
             inline = list(paginated(pr_path + "/comments"))
@@ -167,8 +263,12 @@ def main():
             # Fetch the authoritative summary a second time after the evidence reads.
             # A same-head review may have restarted while collecting the inline data.
             newest = list(paginated(f"/repos/{repo}/issues/{number}/comments"))
-            if clean_review(newest, head, inline, reviews):
-                assert_current(github(pr_path), head, repo)
+            final_pr = github(pr_path)
+            final_base = require_current_base(repo, final_pr, head, github)
+            if (final_base == base and clean_review(newest, head, inline, reviews)
+                    and latest_ci_state(repo, final_pr, head, final_base) == "success"):
+                if require_current_base(repo, github(pr_path), head, github) != base:
+                    raise RuntimeError("Authoritative main changed during verification")
                 print("Verified clean Codex review of exact head", flush=True)
                 return
         time.sleep(15)
@@ -178,5 +278,7 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--resolve"]:
         resolve_context()
+    elif sys.argv[1:] == ["--invalidate-stale-base"]:
+        invalidate_stale_base()
     else:
         main()
