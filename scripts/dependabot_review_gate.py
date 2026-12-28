@@ -2,7 +2,9 @@
 import json
 import os
 import re
+import sys
 import time
+from urllib.parse import urlencode
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -47,7 +49,7 @@ def clean_review(comments, head, inline_comments=(), reviews=()):
         return False
     # Fail closed if the exact head has an authentic inline finding or negative review.
     # An edited summary is not enough to override existing findings.
-    if any(is_codex(c.get("user")) and head in (c.get("commit_id"), c.get("original_commit_id"))
+    if any(is_codex(c.get("user")) and (c.get("original_commit_id") or c.get("commit_id")) == head
            for c in inline_comments):
         return False
     return not any(is_codex(r.get("user")) and r.get("commit_id") == head
@@ -85,11 +87,72 @@ def assert_current(pr, head, repo):
         raise RuntimeError("PR closed, retargeted, or head changed; use a fresh check")
 
 
-def main():
+def resolve_event(event_name, event, repo, api=github):
+    """Resolve the live PR; never accept an arbitrary branch/SHA from a comment."""
+    expected_head = None
+    if event_name == "pull_request_target":
+        number = event["number"]
+        expected_head = event["pull_request"]["head"]["sha"]
+    elif event_name == "issue_comment":
+        comment = event["comment"]
+        if (not event["issue"].get("pull_request")
+                or not is_codex(comment.get("user"))
+                or not any((body or "").splitlines()[:1] == [SUMMARY] for body in (
+                    comment.get("body"), event.get("changes", {}).get("body", {}).get("from")))):
+            raise RuntimeError("Not an authentic Codex review summary event")
+        number = event["issue"]["number"]
+    elif event_name == "workflow_run":
+        run = event["workflow_run"]
+        if (run.get("name") != "Codex Review Evidence Signal"
+                or run.get("event") not in {"pull_request_review", "pull_request_review_comment"}
+                or (run.get("path") or "").split("@", 1)[0] != ".github/workflows/codex-review-evidence.yml"):
+            raise RuntimeError("Not a review evidence workflow event")
+        prs = run.get("pull_requests") or []
+        if len(prs) > 1:
+            raise RuntimeError("Ambiguous signal PR")
+        if prs:
+            number = prs[0]["number"]
+        else:
+            # GitHub sometimes omits pull_requests in workflow_run. Resolve by the
+            # authenticated event's repository+head branch and require a unique match.
+            head_repo = (run.get("head_repository") or {}).get("full_name")
+            branch = run.get("head_branch")
+            if not head_repo or not branch:
+                raise RuntimeError("Signal missing PR and branch")
+            owner = head_repo.split("/", 1)[0]
+            query = urlencode({"state": "open", "base": "main", "head": f"{owner}:{branch}", "per_page": 100})
+            candidates = api(f"/repos/{repo}/pulls?{query}")
+            matches = [p for p in candidates if p.get("head", {}).get("ref") == branch
+                       and (p["head"].get("repo") or {}).get("full_name") == head_repo]
+            if len(matches) != 1:
+                raise RuntimeError("Could not uniquely resolve signal PR")
+            number = matches[0]["number"]
+    else:
+        raise RuntimeError("Unsupported gate event")
+    if type(number) is not int or number < 1:
+        raise RuntimeError("Invalid PR number")
+    pr = api(f"/repos/{repo}/pulls/{number}")
+    head = pr["head"]["sha"]
+    assert_current(pr, expected_head or head, repo)
+    base_sha = pr["base"]["sha"]
+    for sha in (head, base_sha):
+        if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{40}", sha) is None:
+            raise RuntimeError("Invalid commit SHA")
+    return {"number": number, "head": head, "base_sha": base_sha}
+
+
+def resolve_context():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    values = resolve_event(os.environ["GITHUB_EVENT_NAME"], event, os.environ["GITHUB_REPOSITORY"])
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        for key, value in values.items():
+            out.write(f"{key}={value}\n")
+
+
+def main():
     repo = os.environ["GITHUB_REPOSITORY"]
-    number = int(event["number"])
-    head = event["pull_request"]["head"]["sha"]
+    number = int(os.environ["PR_NUMBER"])
+    head = os.environ["PR_HEAD"]
     if re.fullmatch(r"[a-f0-9]{40}", head) is None:
         raise RuntimeError("Invalid head SHA")
     pr_path = f"/repos/{repo}/pulls/{number}"
@@ -101,7 +164,10 @@ def main():
         if clean_review(comments, head):
             inline = list(paginated(pr_path + "/comments"))
             reviews = list(paginated(pr_path + "/reviews"))
-            if clean_review(comments, head, inline, reviews):
+            # Fetch the authoritative summary a second time after the evidence reads.
+            # A same-head review may have restarted while collecting the inline data.
+            newest = list(paginated(f"/repos/{repo}/issues/{number}/comments"))
+            if clean_review(newest, head, inline, reviews):
                 assert_current(github(pr_path), head, repo)
                 print("Verified clean Codex review of exact head", flush=True)
                 return
@@ -110,4 +176,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--resolve"]:
+        resolve_context()
+    else:
+        main()

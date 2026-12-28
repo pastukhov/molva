@@ -57,6 +57,12 @@ class ReviewGateTests(unittest.TestCase):
     def test_exact_head_inline_and_negative_review(self):
         self.assertFalse(gate.clean_review([summary()], HEAD, [{"user": BOT, "original_commit_id": HEAD}]))
         self.assertTrue(gate.clean_review([summary()], HEAD, [{"user": BOT, "original_commit_id": OLD}]))
+        self.assertTrue(gate.clean_review([summary()], HEAD, [
+            {"user": BOT, "original_commit_id": OLD, "commit_id": HEAD}]))
+        self.assertFalse(gate.clean_review([summary()], HEAD, [
+            {"user": BOT, "original_commit_id": HEAD, "commit_id": OLD}]))
+        self.assertFalse(gate.clean_review([summary()], HEAD, [
+            {"user": BOT, "commit_id": HEAD}]))
         self.assertFalse(gate.clean_review([summary()], HEAD, reviews=[
             {"user": BOT, "commit_id": HEAD, "state": "CHANGES_REQUESTED"}]))
 
@@ -69,10 +75,57 @@ class ReviewGateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gate.assert_current(changed, HEAD, "pastukhov/example")
 
+    def test_trusted_event_resolution(self):
+        repo = "pastukhov/example"
+        pr = {"number": 7, "state": "open", "head": {"sha": HEAD, "ref": "dependabot/pip/example",
+                  "repo": {"full_name": repo}}, "base": {"ref": "main", "sha": OLD,
+                  "repo": {"full_name": repo}}}
+        def api(path):
+            if path == f"/repos/{repo}/pulls/7":
+                return pr
+            if path.startswith(f"/repos/{repo}/pulls?"):
+                return [pr]
+            self.fail(f"unexpected API path {path}")
+
+        issue = {"issue": {"number": 7, "pull_request": {"url": "present"}}, "comment": summary()}
+        expected = {"number": 7, "head": HEAD, "base_sha": OLD}
+        self.assertEqual(gate.resolve_event("issue_comment", issue, repo, api), expected)
+        self.assertEqual(gate.resolve_event("issue_comment", dict(issue, comment={
+            **summary(), "body": "changed"}, changes={"body": {"from": summary()["body"]}}), repo, api), expected)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("issue_comment", dict(issue, comment=summary(user={"id": 42, "login": BOT["login"]})), repo, api)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("issue_comment", dict(issue, comment={"user": BOT, "body": "unrelated"}), repo, api)
+        target = {"number": 7, "pull_request": {"head": {"sha": HEAD}}}
+        self.assertEqual(gate.resolve_event("pull_request_target", target, repo, api), expected)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("pull_request_target", {"number": 7, "pull_request": {"head": {"sha": OLD}}}, repo, api)
+
+        run = {"name": "Codex Review Evidence Signal", "event": "pull_request_review",
+               "path": ".github/workflows/codex-review-evidence.yml",
+               "pull_requests": [{"number": 7}], "head_branch": "dependabot/pip/example",
+               "head_repository": {"full_name": repo}}
+        self.assertEqual(gate.resolve_event("workflow_run", {"workflow_run": run}, repo, api), expected)
+        self.assertEqual(gate.resolve_event("workflow_run", {"workflow_run": dict(run, pull_requests=[])}, repo, api), expected)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("workflow_run", {"workflow_run": dict(run, path=".github/workflows/other.yml")}, repo, api)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("workflow_run", {"workflow_run": dict(run, pull_requests=[{"number": 7}, {"number": 8}])}, repo, api)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("workflow_run", {"workflow_run": dict(run, pull_requests=[], head_repository={"full_name": "other/repo"})}, repo, api)
+
     def test_privileged_workflow_uses_only_base_checkout(self):
         workflow = (ROOT / ".github/workflows/dependabot-codex-review.yml").read_text()
         self.assertIn("pull_request_target:", workflow)
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+        self.assertIn("ref: ${{ needs.resolve.outputs.base_sha }}", workflow)
+        self.assertIn('issue_comment:', workflow)
+        self.assertIn('types: [created, edited, deleted]', workflow)
+        self.assertIn('github.event.comment.user.id == 199175422', workflow)
+        self.assertIn('github.event.comment.user.login', workflow)
+        self.assertIn('workflow_run:', workflow)
+        self.assertIn('Codex Review Evidence Signal', workflow)
+        self.assertIn('types: [requested, completed]', workflow)
+        self.assertIn('needs.resolve.outputs.number', workflow)
         self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
         self.assertIn("persist-credentials: false", workflow)
         self.assertIn("statuses: write", workflow)
@@ -80,6 +133,14 @@ class ReviewGateTests(unittest.TestCase):
         self.assertNotIn("pull-requests: write", workflow)
         self.assertNotIn("download-artifact", workflow)
         self.assertNotIn("gh pr merge", workflow)
+        signal = (ROOT / ".github/workflows/codex-review-evidence.yml").read_text()
+        self.assertIn("pull_request_review:", signal)
+        self.assertIn("pull_request_review_comment:", signal)
+        self.assertIn("permissions: {}", signal)
+        self.assertNotIn("actions/checkout", signal)
+        self.assertNotIn("secrets.", signal)
+        self.assertNotIn("github.token", signal)
+        self.assertNotIn("write", signal)
 
 
 if __name__ == "__main__":
