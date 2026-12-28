@@ -87,13 +87,37 @@ def assert_current(pr, head, repo):
         raise RuntimeError("PR closed, retargeted, or head changed; use a fresh check")
 
 
+def is_ci_run(run, head=None):
+    return (run.get("name") == "CI" and run.get("event") == "pull_request"
+            and (run.get("path") or "").split("@", 1)[0] == ".github/workflows/check.yml"
+            and (head is None or run.get("head_sha") == head))
+
+
+def ci_state(runs, number, head):
+    """Use the latest authentic exact-head normal PR CI run associated with this PR."""
+    exact = [run for run in runs if is_ci_run(run, head)]
+    if not exact:
+        return "pending"
+    latest = max(exact, key=lambda run: run["id"])
+    if (not any(pr.get("number") == number for pr in (latest.get("pull_requests") or []))
+            or latest.get("status") != "completed"):
+        return "pending"
+    return "success" if latest.get("conclusion") == "success" else "failure"
+
+
+def latest_ci_state(repo, number, head):
+    query = urlencode({"event": "pull_request", "head_sha": head, "per_page": 100})
+    result = github(f"/repos/{repo}/actions/workflows/check.yml/runs?{query}")
+    runs = result.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise RuntimeError("Unexpected GitHub CI response")
+    return ci_state(runs, number, head)
+
+
 def resolve_event(event_name, event, repo, api=github):
     """Resolve the live PR; never accept an arbitrary branch/SHA from a comment."""
     expected_head = None
-    if event_name == "pull_request_target":
-        number = event["number"]
-        expected_head = event["pull_request"]["head"]["sha"]
-    elif event_name == "issue_comment":
+    if event_name == "issue_comment":
         comment = event["comment"]
         if (not event["issue"].get("pull_request")
                 or not is_codex(comment.get("user"))
@@ -103,10 +127,14 @@ def resolve_event(event_name, event, repo, api=github):
         number = event["issue"]["number"]
     elif event_name == "workflow_run":
         run = event["workflow_run"]
-        if (run.get("name") != "Codex Review Evidence Signal"
+        if is_ci_run(run):
+            expected_head = run.get("head_sha")
+            if not isinstance(expected_head, str) or re.fullmatch(r"[a-f0-9]{40}", expected_head) is None:
+                raise RuntimeError("Normal PR CI event missing exact head")
+        elif (run.get("name") != "Codex Review Evidence Signal"
                 or run.get("event") not in {"pull_request_review", "pull_request_review_comment"}
                 or (run.get("path") or "").split("@", 1)[0] != ".github/workflows/codex-review-evidence.yml"):
-            raise RuntimeError("Not a review evidence workflow event")
+            raise RuntimeError("Not a trusted PR CI or review evidence workflow event")
         prs = run.get("pull_requests") or []
         if len(prs) > 1:
             raise RuntimeError("Ambiguous signal PR")
@@ -160,6 +188,12 @@ def main():
     print(f"Waiting for clean Codex review of PR #{number} at {head}", flush=True)
     while time.monotonic() < deadline:
         assert_current(github(pr_path), head, repo)
+        state = latest_ci_state(repo, number, head)
+        if state == "failure":
+            raise RuntimeError("Latest exact-head normal PR CI did not succeed")
+        if state != "success":
+            time.sleep(15)
+            continue
         comments = list(paginated(f"/repos/{repo}/issues/{number}/comments"))
         if clean_review(comments, head):
             inline = list(paginated(pr_path + "/comments"))
@@ -167,7 +201,7 @@ def main():
             # Fetch the authoritative summary a second time after the evidence reads.
             # A same-head review may have restarted while collecting the inline data.
             newest = list(paginated(f"/repos/{repo}/issues/{number}/comments"))
-            if clean_review(newest, head, inline, reviews):
+            if clean_review(newest, head, inline, reviews) and latest_ci_state(repo, number, head) == "success":
                 assert_current(github(pr_path), head, repo)
                 print("Verified clean Codex review of exact head", flush=True)
                 return

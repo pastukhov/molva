@@ -1,7 +1,9 @@
 """Offline regression fixtures for the trusted Codex review gate."""
 import importlib.util
 import json
+import os
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,9 +99,23 @@ class ReviewGateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             gate.resolve_event("issue_comment", dict(issue, comment={"user": BOT, "body": "unrelated"}), repo, api)
         target = {"number": 7, "pull_request": {"head": {"sha": HEAD}}}
-        self.assertEqual(gate.resolve_event("pull_request_target", target, repo, api), expected)
+        with self.assertRaises(RuntimeError):
+            gate.resolve_event("pull_request_target", target, repo, api)
         with self.assertRaises(RuntimeError):
             gate.resolve_event("pull_request_target", {"number": 7, "pull_request": {"head": {"sha": OLD}}}, repo, api)
+
+        ci = {"name": "CI", "event": "pull_request", "path": ".github/workflows/check.yml",
+              "head_sha": HEAD, "pull_requests": [{"number": 7}], "status": "completed",
+              "conclusion": "success"}
+        self.assertEqual(gate.resolve_event("workflow_run", {"workflow_run": ci}, repo, api), expected)
+        # A failed or pending CI event must target the actual PR head for invalidation,
+        # but cannot authorize a merge. The live CI state is independently checked.
+        for state in (dict(ci, status="in_progress", conclusion=None), dict(ci, conclusion="failure")):
+            self.assertEqual(gate.resolve_event("workflow_run", {"workflow_run": state}, repo, api), expected)
+        for bad in (dict(ci, event="push"), dict(ci, event="workflow_dispatch"),
+                    dict(ci, head_sha=OLD), dict(ci, path=".github/workflows/spoof.yml")):
+            with self.assertRaises(RuntimeError):
+                gate.resolve_event("workflow_run", {"workflow_run": bad}, repo, api)
 
         run = {"name": "Codex Review Evidence Signal", "event": "pull_request_review",
                "path": ".github/workflows/codex-review-evidence.yml",
@@ -114,9 +130,50 @@ class ReviewGateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             gate.resolve_event("workflow_run", {"workflow_run": dict(run, pull_requests=[], head_repository={"full_name": "other/repo"})}, repo, api)
 
+    def test_ci_state_requires_latest_associated_exact_head(self):
+        run = {"id": 10, "name": "CI", "event": "pull_request", "path": ".github/workflows/check.yml",
+               "head_sha": HEAD, "pull_requests": [{"number": 7}], "status": "completed", "conclusion": "success"}
+        self.assertEqual(gate.ci_state([run], 7, HEAD), "success")
+        for invalid in (dict(run, event="push"), dict(run, head_sha=OLD),
+                        dict(run, pull_requests=[{"number": 8}]), dict(run, pull_requests=[]),
+                        dict(run, path=".github/workflows/other.yml"), dict(run, name="Spoof")):
+            self.assertEqual(gate.ci_state([invalid], 7, HEAD), "pending")
+        self.assertEqual(gate.ci_state([run, dict(run, id=11, status="in_progress", conclusion=None)], 7, HEAD), "pending")
+        self.assertEqual(gate.ci_state([run, dict(run, id=11, pull_requests=[])], 7, HEAD), "pending")
+        for conclusion in ("failure", "cancelled", "skipped", "timed_out", "neutral"):
+            self.assertEqual(gate.ci_state([run, dict(run, id=11, conclusion=conclusion)], 7, HEAD), "failure")
+        self.assertEqual(gate.ci_state([], 7, HEAD), "pending")
+
+    def test_main_fails_closed_before_review_without_green_ci(self):
+        repo = "pastukhov/example"
+        pr = {"state": "open", "head": {"sha": HEAD},
+              "base": {"ref": "main", "repo": {"full_name": repo}}}
+        env = {"GITHUB_REPOSITORY": repo, "PR_NUMBER": "7", "PR_HEAD": HEAD}
+        for state in ("failure", "pending"):
+            with self.subTest(state=state), patch.dict(os.environ, env), \
+                    patch.object(gate, "github", return_value=pr), \
+                    patch.object(gate, "latest_ci_state", return_value=state), \
+                    patch.object(gate, "paginated", side_effect=AssertionError("must not read or accept review")), \
+                    patch.object(gate.time, "monotonic", side_effect=[0, 0, 721]), \
+                    patch.object(gate.time, "sleep"):
+                with self.assertRaises(RuntimeError):
+                    gate.main()
+
+    def test_normal_ci_tests_locked_dependencies_and_existing_checks(self):
+        workflow = (ROOT / ".github/workflows/check.yml").read_text()
+        for command in ("uv sync --locked --python 3.11", "uv run --locked --python 3.11 molva --version",
+                        "uv run --locked --python 3.11 python -m unittest discover -s tests",
+                        "git diff --check", "scripts/validate_conventional_commit.sh", "bash evals/check.sh"):
+            self.assertIn(command, workflow)
+        self.assertNotIn("contents: write", workflow)
+
     def test_privileged_workflow_uses_only_base_checkout(self):
         workflow = (ROOT / ".github/workflows/dependabot-codex-review.yml").read_text()
-        self.assertIn("pull_request_target:", workflow)
+        self.assertNotIn("pull_request_target", workflow)
+        self.assertIn("workflows: [CI, Codex Review Evidence Signal]", workflow)
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", workflow)
+        self.assertIn("actions: read", workflow)
+        self.assertIn("ref: ${{ github.sha }}", workflow)
         self.assertIn("ref: ${{ needs.resolve.outputs.base_sha }}", workflow)
         self.assertIn('issue_comment:', workflow)
         self.assertIn('types: [created, edited, deleted]', workflow)

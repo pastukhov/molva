@@ -1,13 +1,10 @@
 name: Dependabot Codex review gate
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
-    workflows: [Codex Review Evidence Signal]
+    workflows: [CI, Codex Review Evidence Signal]
     types: [requested, completed]
 
 permissions: {}
@@ -17,14 +14,14 @@ jobs:
     # issue_comment and workflow_run run from the default branch. The untrusted
     # PR review signal contributes no code, outputs, or artifacts.
     if: >-
-      github.event_name == 'pull_request_target' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        github.event.comment.user.id == 199175422 &&
        github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
        (startsWith(github.event.comment.body, '<!-- codex-pull-request-review-summary -->') ||
         startsWith(github.event.changes.body.from, '<!-- codex-pull-request-review-summary -->'))) ||
       (github.event_name == 'workflow_run' &&
-       (github.event.workflow_run.event == 'pull_request_review' ||
+       (github.event.workflow_run.event == 'pull_request' ||
+        github.event.workflow_run.event == 'pull_request_review' ||
         github.event.workflow_run.event == 'pull_request_review_comment'))
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -38,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: scripts/dependabot_review_gate.py
           sparse-checkout-cone-mode: false
@@ -56,6 +53,7 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
+      actions: read
       statuses: write
     concurrency:
       group: dependabot-codex-review-${{ needs.resolve.outputs.number }}
